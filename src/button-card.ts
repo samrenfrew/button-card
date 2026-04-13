@@ -62,6 +62,7 @@ import {
   findEntities,
   lovelaceViewIsSection,
 } from './helpers';
+import YAML from 'yaml';
 import { createThing } from './common/create-thing';
 import { styles } from './styles';
 import { computeStateDisplay } from './common/compute_state_display';
@@ -81,6 +82,7 @@ import {
   DEFAULT_UNLOCK_ICON,
   DEFAULT_STATE_COLOR,
   DEFAULT_FAILED_TOAST_MESSAGE,
+  DEFAULT_TEMPLATES_URL,
   NORMALISED_ACTION,
 } from './common/const';
 import { handleAction } from './handle-action';
@@ -185,6 +187,10 @@ class ButtonCard extends LitElement {
   private _cards: ButtonCardEmbeddedCards = {};
 
   private _cardsConfig: ButtonCardEmbeddedCardsConfig = {};
+
+  private _pendingConfig?: ExternalButtonCardConfig;
+
+  private static _templates: Record<string, Promise<Record<string, any>>> = {};
 
   private _monitoredEntities: string[] = [];
 
@@ -1636,7 +1642,35 @@ class ButtonCard extends LitElement {
     }
   }
 
-  private _configFromLLTemplates(ll: any, config: any): ExternalButtonCardConfig {
+  private async _getTemplates(): Promise<Record<string, any>> {
+    const ll = getLovelace() || getLovelaceCast();
+    const url = ll?.config?.button_card_templates_url ?? DEFAULT_TEMPLATES_URL;
+    const inline = ll?.config?.button_card_templates ?? {};
+    const fromFile = (await this._fetchTemplate(url)) ?? {};
+    return { ...fromFile, ...inline };
+  }
+
+  private async _fetchTemplate(url: string): Promise<Record<string, any>> {
+    const cached = this._templates[url];
+    if (cached) return cached;
+
+    const fetchPromise = fetch(`${url}?t=${Date.now()}`)
+      .then((res) => (res.ok ? res.text() : Promise.reject(new Error(`HTTP ${res.status}`))))
+      .then((text) => {
+        try {
+          const parsed = YAML.parse(text) ?? {};
+          return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+        } catch {
+          return {};
+        }
+      })
+      .catch(() => ({}));
+
+    this._templates[url] = fetchPromise;
+    return fetchPromise;
+  }
+
+  private _configFromLLTemplates(templateMap: Record<string, any>, config: any): ExternalButtonCardConfig {
     const tpl = config.template;
     let result: any = {};
     if (!tpl) {
@@ -1645,9 +1679,8 @@ class ButtonCard extends LitElement {
       let mergedStateConfig: StateConfig[] | undefined;
       const tpls = tpl && Array.isArray(tpl) ? tpl : [tpl];
       tpls?.forEach((template) => {
-        if (!ll.config.button_card_templates?.[template])
-          throw new Error(`Button-card template '${template}' is missing!`);
-        const res = this._configFromLLTemplates(ll, ll.config.button_card_templates[template]);
+        if (!templateMap[template]) throw new Error(`Button-card template '${template}' is missing!`);
+        const res = this._configFromLLTemplates(templateMap, templateMap[template]);
         result = mergeDeep(result, res);
         mergedStateConfig = mergeStatesById(mergedStateConfig, res.state);
       });
@@ -1661,20 +1694,9 @@ class ButtonCard extends LitElement {
     return result as ExternalButtonCardConfig;
   }
 
-  public setConfig(config: ExternalButtonCardConfig): void {
-    if (!config) {
-      throw new Error('Invalid configuration');
-    }
-    if (this._initialSetupComplete) {
-      this._initialSetupComplete = false;
-    }
-
-    this._cards = {};
-    this._cardsConfig = {};
-    this._extraStyles = [];
-    const ll = getLovelace() || getLovelaceCast();
+  private _applyConfig(config: ExternalButtonCardConfig, templateMap: Record<string, any>): void {
     let template: ExternalButtonCardConfig = copy(config);
-    template = this._configFromLLTemplates(ll, template);
+    template = this._configFromLLTemplates(templateMap, template);
     this._config = {
       type: 'custom:button-card',
       group_expand: false,
@@ -1712,6 +1734,34 @@ class ButtonCard extends LitElement {
     if (!this._initialSetupComplete) {
       this._finishSetup();
     }
+  }
+
+  public setConfig(config: ExternalButtonCardConfig): void {
+    if (!config) {
+      throw new Error('Invalid configuration');
+    }
+    if (this._initialSetupComplete) {
+      this._initialSetupComplete = false;
+    }
+
+    this._cards = {};
+    this._cardsConfig = {};
+    this._extraStyles = [];
+
+    const needsTemplates = !!config.template;
+    if (needsTemplates) {
+      this._pendingConfig = config;
+      this._getTemplates().then((templates) => {
+        if (this._pendingConfig) {
+          this._applyConfig(this._pendingConfig, templates);
+          this._pendingConfig = undefined;
+          this.requestUpdate();
+        }
+      });
+      return;
+    }
+
+    this._getTemplates().then((templates) => this._applyConfig(config, templates));
   }
 
   private _loopGroup(entityList: string[] | undefined): void {

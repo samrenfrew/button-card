@@ -37,3 +37,5 @@ export const DEFAULT_FAILED_TOAST_MESSAGE = {
 };
 
 export const NORMALISED_ACTION = 'tap_action';
+
+export const DEFAULT_TEMPLATES_URL = '/local/button_card_templates.yaml';
